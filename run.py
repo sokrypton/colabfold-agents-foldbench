@@ -12,6 +12,13 @@ exit status, seconds, tokens). A run skips successful folds and retries the rest
 other settings is refused. The status is "running" until the fold finishes,
 "timeout" on timeout, "binary-changed" on a rebuild during a fold and "empty" for exit 0 without a non-empty .cif.
 <run>/run.json records the settings, the binary's sha256 and git commit, and the GPU.
+
+All targets are folded in one cf-af3 process (its --batch): the weights are loaded and the GPU started once, and each input is
+featurised while the one before it folds. Every output file is the same, byte for byte, as with one process a target (checked on
+OpenBind-0, all 150 targets, in order and reversed), and a run takes about half the time. Each target still gets its fold.log, its
+row in status.csv (seconds from the previous target's end) and the timeout; the whole log is kept in <run>/batch.log. A target
+the batch does not finish (it failed, the process stopped, or no target finished within --timeout) is then folded on its own, so
+a failure costs time, never a different result. --no-batch: one process a target throughout, as before.
 """
 import argparse
 import csv
@@ -19,9 +26,11 @@ import glob
 import hashlib
 import json
 import os
+import queue
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -93,6 +102,84 @@ def clear_stale_outputs(out_dir, pdb_id):
                 os.remove(path)
 
 
+def fold_batch(args, binary, extra, targets, tokens, folded_ok, record, check_binary):
+    """One cf-af3 --batch process over the targets not yet folded. What it leaves unfolded, the caller folds one by one."""
+    todo = [t for t in targets if not folded_ok(t)]
+    if not todo:
+        return
+    paths = {t: (os.path.abspath(os.path.join(args.run, "pred", t, f"{t}.cif")),
+                 os.path.abspath(os.path.join(args.data, "inputs", t + ".json"))) for t in todo}
+    if any(any(c.isspace() for c in p) for ps in paths.values() for p in ps):
+        print("--batch: a path has a space in it; folding one target a process", flush=True)
+        return
+    listing = os.path.abspath(os.path.join(args.run, "batch.txt"))
+    with open(listing, "w", encoding="utf-8") as f:
+        f.writelines(f"{out} --job={job}\n" for out, job in paths.values())
+    for t in todo:
+        os.makedirs(os.path.dirname(paths[t][0]), exist_ok=True)
+        record(t, "running", "")
+        clear_stale_outputs(os.path.dirname(paths[t][0]), t)
+    # (the command's order as without --batch: settings, seeds, then the extra flags; a line carries only its output and input)
+    cmd = [binary, f"--model={args.model}", *shlex.split(args.settings)] + ([f"--seeds={args.seeds}"] if args.seeds else []) \
+        + extra + [f"--batch={listing}"]
+    ending = {f"-> {out}": t for t, (out, _) in paths.items()}
+    lines, owner = [], {}            # (every line of the log, and for a target the index of its last line)
+    done, last = [], time.time()
+    start = last
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError as exc:
+        print(f"--batch: could not start {binary} ({exc}); folding one target a process", flush=True)
+        return
+    q = queue.Queue()
+    threading.Thread(target=lambda: [q.put(x) for x in proc.stdout] + [q.put(None)], daemon=True).start()
+    log = open(os.path.join(args.run, "batch.log"), "w", encoding="utf-8")
+    log.write(" ".join(cmd) + "\n\n")
+    finished = None                  # (a target whose summary line came: its timing line follows)
+    try:
+        while True:
+            try:
+                line = q.get(timeout=max(1.0, args.timeout - (time.time() - last)))
+            except queue.Empty:
+                print(f"--batch: no target finished in {args.timeout} s; folding the rest one by one", flush=True)
+                proc.kill()
+                break
+            if line is None:
+                break
+            log.write(line)
+            log.flush()
+            lines.append(line)
+            text = line.rstrip("\n")
+            t = ending.get(text[text.rfind("-> "):]) if "-> " in text else None
+            if t is not None and t not in owner:
+                finished = t
+                owner[t] = len(lines) - 1
+                now = time.time()
+                check_binary(t)
+                if has_output(paths[t][0]):
+                    record(t, 0, f"{now - last:.1f}")
+                    done.append(t)
+                    print(f"[batch {len(done)}/{len(todo)}] {t} ({tokens[t]} tokens): exit 0 in {now - last:.0f} s", flush=True)
+                last = now
+            elif finished is not None and text.startswith("fold "):
+                owner[finished] = len(lines) - 1
+                finished = None
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+    # Each fold.log: the command, then the lines since the previous target finished (the next input's featurisation can show
+    # among them: it runs while this one folds).
+    prev = 0
+    for t in sorted(owner, key=owner.get):
+        with open(os.path.join(os.path.dirname(paths[t][0]), "fold.log"), "w", encoding="utf-8") as f:
+            f.write(" ".join(cmd) + "\n\n" + "".join(lines[prev:owner[t] + 1]))
+        prev = owner[t] + 1
+    print(f"--batch: {len(done)} of {len(todo)} targets folded in {time.time() - start:.0f} s (exit {proc.returncode})", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
@@ -103,6 +190,8 @@ def main(argv=None):
     ap.add_argument("--settings", default="--recycles=10 --samples=5 --steps=200")
     ap.add_argument("--seeds", default="", help="these seeds alone (comma-separated), not the input's five")
     ap.add_argument("--timeout", type=int, default=7200, help="seconds a target may take")
+    ap.add_argument("--batch", action=argparse.BooleanOptionalAction, default=True,
+                    help="fold the targets in one cf-af3 process (the default: the same bytes, faster); --no-batch: one a target")
     args, extra = ap.parse_known_args(argv)
     extra = [a for a in extra if a != "--"]
 
@@ -141,6 +230,7 @@ def main(argv=None):
         "extra": extra,
         "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith(("AF3_", "LF_"))},
         "subset": os.path.basename(args.subset),
+        "batch": args.batch,      # (the same bytes either way, so a run can be resumed with or without it)
     }
     with open(args.subset) as f:
         targets = list(dict.fromkeys(f.read().split()))
@@ -193,6 +283,9 @@ def main(argv=None):
             w.writerows(status[t] for t in dict.fromkeys(targets) if t in status)
             w.writerows(r for t, r in status.items() if t not in target_set)
         os.replace(status_path + ".part", status_path)
+
+    if args.batch:
+        fold_batch(args, binary, extra, targets, tokens, folded_ok, record, check_binary)
 
     for n, pdb_id in enumerate(targets, 1):
         out_dir = os.path.join(args.run, "pred", pdb_id)

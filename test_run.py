@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -64,7 +65,7 @@ class ResumeTests(unittest.TestCase):
         subset = self.root / "subset.txt"
         subset.write_text("T1\nT2\n")
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
-        args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x"]
+        args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x", "--no-batch"]
 
         def rebuild(cmd, **kwargs):
             out = Path(next(arg[6:] for arg in cmd if arg.startswith("--out=")))
@@ -92,7 +93,7 @@ class ResumeTests(unittest.TestCase):
             pred = folder / "pred" / target
             pred.mkdir(parents=True)
             (pred / (target + ".cif")).write_text("fold")
-        args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x"]
+        args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x", "--no-batch"]
         marker = folder / "eval/lookup.txt"
 
         def submit(targets, expected):
@@ -120,6 +121,62 @@ class ResumeTests(unittest.TestCase):
         (folder / "pred/T1/T1.cif").unlink()
         submit("T1\n", 1)
         self.assertEqual(marker.read_text(), "")
+
+    def test_batch_folds_in_one_process_and_retries_the_rest_alone(self):
+        # A stand-in cf-af3: in --batch, T2's line fails and, with CRASH set, the process dies at T3.
+        binary = self.root / "cf-af3"
+        calls = self.root / "calls"
+        binary.write_text(f"""#!{sys.executable}
+import os, sys
+a = sys.argv[1:]
+open({str(calls)!r}, "a").write(" ".join(a) + "\\n")
+def fold(out):
+    if out.endswith("T2.cif"):
+        print("Error: unreadable")
+        return False
+    open(out[:-4] + "_sample0.cif", "w").write("s")
+    open(out, "w").write("fold")
+    print("  seed 1 sample 0: -> " + out[:-4] + "_sample0.cif")
+    print("mean pLDDT 90  -> " + out)
+    print("fold 1: total 1 ms")
+    return True
+batch = [x[8:] for x in a if x.startswith("--batch=")]
+if batch:
+    ok = True
+    for line in open(batch[0]):
+        if os.environ.get("CRASH") and line.split()[0].endswith("T3.cif"):
+            sys.stdout.flush()
+            os._exit(139)
+        ok &= fold(line.split()[0])
+        sys.stdout.flush()
+    sys.exit(0 if ok else 1)
+sys.exit(0 if fold(next(x[6:] for x in a if x.startswith("--out="))) else 1)
+""")
+        binary.chmod(0o755)
+        (self.root / "inputs").mkdir()
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\nT3,30\nT4,40\n")
+        subset = self.root / "subset.txt"
+        subset.write_text("T1\nT2\nT3\nT4\n")
+        for crash in ("", "1"):
+            folder = self.root / f"folds{crash}"
+            calls.write_text("")
+            args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x",
+                    "--seeds=7", "--", "--fp8"]
+            with mock.patch.object(run, "_sh", return_value=None), mock.patch.object(run, "_gpu", return_value=None), \
+                 mock.patch.dict("os.environ", {"CRASH": crash}), mock.patch("sys.stdout", new=io.StringIO()), \
+                 self.assertRaises(SystemExit) as stop:
+                run.main(args)
+            self.assertEqual(stop.exception.code, 1)
+            with (folder / "status.csv").open(newline="") as f:
+                self.assertEqual([(r["pdb_id"], r["exit"]) for r in csv.DictReader(f)],
+                                 [("T1", "0"), ("T2", "1"), ("T3", "0"), ("T4", "0")])
+            made = calls.read_text().splitlines()
+            # (the batch keeps the flags' order of a single fold: settings, seeds, then the extra flags)
+            self.assertTrue(made[0].startswith("--model=x --recycles=10 --samples=5 --steps=200 --seeds=7 --fp8 --batch="))
+            alone = ["T2"] + (["T3", "T4"] if crash else [])
+            self.assertEqual([c.split("--job=")[1].split()[0][-7:-5] for c in made[1:]], alone)
+            self.assertIn("-> ", (folder / "pred/T1/fold.log").read_text())
+            self.assertTrue(json.loads((folder / "run.json").read_text())["batch"])
 
 
 if __name__ == "__main__":
