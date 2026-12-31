@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -195,6 +196,45 @@ sys.exit(0 if fold(next(x[6:] for x in a if x.startswith("--out="))) else 1)
         self.assertEqual(stop.exception.code, 0)
         self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.assertIn("batch.log", (folder / "pred/T3/fold.log").read_text())
+
+    def test_batch_timeout_holds_with_output_or_a_closed_stdout(self):
+        # A stand-in cf-af3 whose --batch never finishes a target: it prints progress every 0.22 s, or closes stdout and stays up.
+        binary = self.root / "cf-af3"
+        binary.write_text(f"""#!{sys.executable}
+import os, sys, time
+a = sys.argv[1:]
+if any(x.startswith("--batch=") for x in a):
+    end = time.monotonic() + 30
+    if os.environ.get("HANG") == "close":
+        os.close(1)
+    while time.monotonic() < end:
+        if os.environ.get("HANG") == "chatty":
+            print("  step", flush=True)
+        time.sleep(0.22)
+    sys.exit(0)
+out = next(x[6:] for x in a if x.startswith("--out="))
+open(out, "w").write("fold")
+print("mean pLDDT 90  -> " + out)
+""")
+        binary.chmod(0o755)
+        (self.root / "inputs").mkdir()
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
+        subset = self.root / "subset.txt"
+        subset.write_text("T1\nT2\n")
+        for hang in ("chatty", "close"):
+            folder = self.root / hang
+            out = io.StringIO()
+            start = time.monotonic()
+            with mock.patch.object(run, "_sh", return_value=None), mock.patch.object(run, "_gpu", return_value=None), \
+                 mock.patch.dict("os.environ", {"HANG": hang}), mock.patch("sys.stdout", new=out), \
+                 self.assertRaises(SystemExit) as stop:
+                run.main([f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x",
+                          "--timeout=1"])
+            self.assertLess(time.monotonic() - start, 10, hang)
+            self.assertEqual(stop.exception.code, 0, out.getvalue())
+            self.assertIn("no target finished in 1 s", out.getvalue())
+            with (folder / "status.csv").open(newline="") as f:
+                self.assertEqual([(r["pdb_id"], r["exit"]) for r in csv.DictReader(f)], [("T1", "0"), ("T2", "0")])
 
 
 if __name__ == "__main__":
