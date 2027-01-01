@@ -141,6 +141,22 @@ class Bonds(unittest.TestCase):
             self.assertAlmostEqual(float(csv_rows["C-N"]["sd"]), 0.01, 4)
             self.assertAlmostEqual(float(csv_rows["C-N"]["broken"]), 0.0, 6)
 
+    def test_pool_prints_counts_even_when_percentages_round_together(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.csv")
+            for broken in (5, 6, 7):
+                total = {kind: [287254 - broken, 0., 0., broken] for kind in bonds.IDEAL}
+                rows = bonds.summary("run", 242, total)
+                with open(path, "w", newline="") as f:
+                    writer = csv.DictWriter(f, rows[0])
+                    writer.writeheader()
+                    writer.writerows(rows)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    bonds.main(["--pool", path])
+                line = next(line for line in buf.getvalue().splitlines() if "C-N" in line)
+                self.assertEqual(line.split()[-2:], ["0.002%", str(broken)])
+
     def test_pool_saved_reports_matches_all_structures(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             paths = []

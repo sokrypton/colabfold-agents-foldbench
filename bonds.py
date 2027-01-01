@@ -250,7 +250,7 @@ def main(argv):
     if not paths or any(a.startswith("--") and a != "--pool" and not a.startswith("--csv=") for a in argv):
         sys.exit(__doc__)
     rows = []
-    print(f"{'run':32s} {'files':>6s} {'bond':5s} {'bonds':>8s} {'mean A':>8s} {'SD A':>8s} {'off by >0.15 A':>15s}")
+    print(f"{'run':32s} {'files':>6s} {'bond':5s} {'bonds':>8s} {'mean A':>8s} {'SD A':>8s} {'off by >0.15 A':>15s} {'broken':>8s}")
     if pooled and out and os.path.exists(out) and any(os.path.samefile(out, p) for p in paths):
         sys.exit("choose a different --csv output to preserve the input reports")
     reports = [("pooled", pool(paths))] if pooled else ((p, measure(p)) for p in paths)
@@ -258,7 +258,8 @@ def main(argv):
         if not got:
             sys.exit(f"{path}: no predicted backbone found")
         for r in got:
-            print(f"{r['run'][:32]:32s} {r['structures']:6d} {r['bond']:5s} {r['bonds']:8d} {r['mean']:8.4f} {r['sd']:8.4f} {100 * r['broken']:14.3f}%", flush=True)
+            broken = round(r["bonds"] * r["broken"])
+            print(f"{r['run'][:32]:32s} {r['structures']:6d} {r['bond']:5s} {r['bonds']:8d} {r['mean']:8.4f} {r['sd']:8.4f} {100 * r['broken']:14.3f}% {broken:8d}", flush=True)
         rows += got
     if out:
         with open(out, "w", newline="") as f:
