@@ -21,6 +21,13 @@ class ResumeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_failure_summary_falls_back_to_last_line(self):
+        wrapper = "af3: the input's export failed"
+        self.assertEqual(run._failure_summary("Error: unrelated stdout\n" + wrapper, wrapper), wrapper)
+        stderr = "Error: earlier\nother failure\n"
+        self.assertEqual(run._failure_summary(stderr, stderr), "other failure")
+        self.assertEqual(run._failure_summary("", ""), "")
+
     def test_gpu_uses_cuda_device_zero(self):
         def get_uuid(buf, device):
             buf.raw = bytes(range(16))
@@ -206,7 +213,9 @@ def fold(out):
         open(out, "w").write("fold")
         return True
     if out.endswith("T2.cif"):
-        print("Error: unreadable")
+        print("Error: short write to scratch/model.bin", file=sys.stderr)
+        print("af3: the input scratch/model.idx was removed before it was read" if os.environ.get("CRASH")
+              else "af3: the input's export failed", file=sys.stderr)
         return False
     open(out[:-4] + "_sample0.cif", "w").write("s")
     open(out, "w").write("fold")
@@ -237,13 +246,17 @@ sys.exit(0 if fold(next(x[6:] for x in a if x.startswith("--out="))) else 1)
             args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x",
                     "--seeds=7", "--", "--fp8"]
             with mock.patch.object(run, "_sh", return_value=None), mock.patch.object(run, "_gpu", return_value=None), \
-                 mock.patch.dict("os.environ", {"CRASH": crash}), mock.patch("sys.stdout", new=io.StringIO()), \
+                 mock.patch.dict("os.environ", {"CRASH": crash}), mock.patch("sys.stdout", new=io.StringIO()) as output, \
                  self.assertRaises(SystemExit) as stop:
                 run.main(args)
             self.assertEqual(stop.exception.code, 1)
             with (folder / "status.csv").open(newline="") as f:
                 self.assertEqual([(r["pdb_id"], r["exit"]) for r in csv.DictReader(f)],
                                  [("T1", "0"), ("T2", "1"), ("T3", "0"), ("T4", "0")])
+            self.assertIn("Error: short write to scratch/model.bin", output.getvalue())
+            log = (folder / "pred/T2/fold.log").read_text()
+            self.assertIn("Error: short write", log)
+            self.assertIn("was removed" if crash else "export failed", log)
             made = calls.read_text().splitlines()
             # (the batch keeps the flags' order of a single fold: settings, seeds, then the extra flags)
             self.assertTrue(made[0].startswith("--model=x --recycles=10 --samples=5 --steps=200 --seeds=7 --fp8 --batch="))

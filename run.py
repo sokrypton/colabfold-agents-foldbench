@@ -40,6 +40,16 @@ def _to_text(x):
     return x.decode(errors="replace") if isinstance(x, bytes) else x
 
 
+def _failure_summary(log, stderr):
+    lines = log.strip().splitlines()
+    last = lines[-1] if lines else ""
+    # The exporter writes its diagnostic before AF3 notices a missing index.
+    removed = last.startswith("af3: the input ") and last.endswith(" was removed before it was read")
+    if removed or last == "af3: the input's export failed":
+        return next((line for line in stderr.splitlines() if line.startswith("Error: ")), last)
+    return last
+
+
 def _sh(repo, *c):
     try:
         r = subprocess.run(c, capture_output=True, text=True, cwd=repo)
@@ -337,16 +347,18 @@ def main(argv=None):
         t0 = time.time()
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
-            code, log = r.returncode, r.stdout + r.stderr
+            code, stderr = r.returncode, r.stderr
+            log = r.stdout + stderr
         except subprocess.TimeoutExpired as e:
-            code, log = "timeout", _to_text(e.stdout) + _to_text(e.stderr)
+            code, stderr = "timeout", _to_text(e.stderr)
+            log = _to_text(e.stdout) + stderr
         secs = time.time() - t0
         with open(os.path.join(out_dir, "fold.log"), "w", encoding="utf-8") as f:
             f.write(" ".join(cmd) + "\n\n" + log)
         check_binary(pdb_id)
         if code == 0 and not has_output(out):
             code = "empty"
-        last = log.strip().splitlines()[-1] if log.strip() else ""
+        last = _failure_summary(log, stderr) if code != 0 else ""
         print(f"[{n}/{len(targets)}] {pdb_id} ({tokens[pdb_id]} tokens): exit {code} in {secs:.0f} s"
               + ("" if code == 0 else f"  {last[:200]}"), flush=True)
         record(pdb_id, code, f"{secs:.1f}")
