@@ -1,10 +1,21 @@
 """Regression tests for top_samples() ranking_score conflict handling in foldbench_eval.py."""
+import csv
 import unittest
 
 from foldbench_eval import top_samples
 
 
 class TopSamplesRankingConflictTests(unittest.TestCase):
+    def test_truncated_ranking_cannot_promote_runner_up(self):
+        rows = ["pdb_id,seed,sample,ranking_score", "7abc,42,0,0.70"]
+        with self.assertRaisesRegex(ValueError, "7abc: missing ranking_score"):
+            top_samples(csv.DictReader(rows + ["7abc,42,1"]))
+
+        # An explicitly empty score still means unranked.
+        best, unranked = top_samples(csv.DictReader(rows + ["7abc,42,1,"]))
+        self.assertEqual(best, {"7abc": (42, 0)})
+        self.assertEqual(unranked, [])
+
     def test_finite_vs_missing_or_nonfinite_ranking_score_raises(self):
         for bad in ("", "nan", "inf", "-inf"):
             rows = [

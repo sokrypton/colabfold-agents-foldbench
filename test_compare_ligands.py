@@ -44,6 +44,26 @@ def _make_run(root, seed, dockq_rows, ligand_rows, targets=("a",)):
     return str(root)
 
 
+class DockQInputTests(unittest.TestCase):
+    def test_short_reference_row_cannot_hide_a_loss(self):
+        with tempfile.TemporaryDirectory() as path, contextlib.redirect_stdout(io.StringIO()):
+            targets = [f"t{i}" for i in range(50)]
+            scores = [(t, "0.8") for t in targets]
+            ligands = [("t0", "1.0", "0.9")]
+            ref = _make_run(Path(path) / "ref", 42, scores, ligands, targets)
+            mode = _make_run(Path(path) / "mode", 42, scores[:-1] + [("t49", "0.05")], ligands, targets)
+            args = ("pair", [ref], [mode], set(targets))
+            self.assertFalse(compare.compare_pair(*args))
+
+            # Drop the final delimiter and score. Treating this like an
+            # explicitly blank score would drop the only loss from both limits.
+            raw = Path(ref) / "eval/run/raw/interface_protein_protein_ost.csv"
+            raw.write_text(raw.read_text().rsplit(",", 1)[0])
+            with self.assertRaisesRegex(ValueError, "dockq_score"):
+                compare.compare_pair(*args)
+            self.assertTrue(compare.compare_pair("subset", [ref], [mode], set(targets[:-1])))
+
+
 class DifferentSeedsDenominatorTests(unittest.TestCase):
     def test_self_comparison_with_partial_seed_coverage_is_zero_and_passes(self):
         k = ("a", "A", "B")
@@ -175,6 +195,33 @@ class LigandsTopValidationTests(unittest.TestCase):
         )
         header = "pdb_id,native_chain_id_1,native_chain_id_2,ligand_id,seed,sample,rmsd,lddt-pli\n"
         (run / "raw/interface_protein_ligand_ost.csv").write_text(header + "".join(ligand_rows))
+
+    def test_validate_row_width_before_filtering_predictions(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            for target in ("a", "b"):
+                # Nonwinning sample of a, or b absent from the prediction table.
+                self._setup_run(root, [f"{target},A,B,X,1,1,1"])
+                for read in (ligands.top, ligands.all_samples):
+                    with self.subTest(target=target, reader=read.__name__):
+                        with self.assertRaisesRegex(ValueError, "missing lddt-pli"):
+                            read(root, {target})
+                        self.assertEqual(read(root, {"other"}), {})
+
+    def test_missing_ligand_score_field_is_not_an_explicit_blank(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            valid = "a,A,B,X,1,0,1,0.9\n"
+            short = "a,A,C,Y,1,0,1"
+            self._setup_run(root, [valid, short])
+            for read in (ligands.top, ligands.all_samples):
+                with self.assertRaisesRegex(ValueError, r"interface_protein_ligand_ost.csv:3: missing lddt-pli"):
+                    read(root)
+                self.assertEqual(read(root, {"b"}), {})
+
+            self._setup_run(root, [valid, short + ",\n"])
+            for read in (ligands.top, ligands.all_samples):
+                self.assertEqual(list(read(root).values()), [(1., .9)])
 
     def test_mixed_decimal_ids_keep_ligands_paired(self):
         with tempfile.TemporaryDirectory() as path:

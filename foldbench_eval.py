@@ -57,6 +57,10 @@ def top_samples(rows):
     for r in rows:
         target = r["pdb_id"]
         seed, sample = sample_id(r)
+        # DictReader fills truncated rows with None. Treating that as unranked
+        # could silently promote a lower-scoring sample.
+        if r.get("ranking_score") is None:
+            raise ValueError(f"{target}: missing ranking_score field for seed {seed}, sample {sample}")
         score = _score_key(r["ranking_score"])
         key = (target, seed, sample)
         if key in rankings and rankings[key] != score:
