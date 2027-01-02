@@ -50,7 +50,8 @@ def atom_rows(text):
     pending = []
     while line:
         raw = line.strip()
-        if raw.startswith(("#", "_")) or raw.lower().startswith(("loop_", "stop_", "data_", "save_", "global_")):
+        first = raw.split(None, 1)[0].lower()
+        if raw.startswith(("#", "_")) or first in ("loop_", "stop_", "global_") or first.startswith(("data_", "save_")):
             break
         values = raw.split()
         if pending or len(values) != len(fields):
@@ -200,7 +201,7 @@ def load_run(path, seed=None):
     def wanted(p):
         return (p.name in ("run.json", "status.csv") or p.name.endswith((RANKS, ".cif"))) and not _is_eval_cif(str(p))
 
-    meta = {}
+    meta = None
     members = {}
     failed = set()
     for p, data in files(path, wanted):
@@ -220,7 +221,7 @@ def load_run(path, seed=None):
                     failed.discard(target_dir)
             continue
         if p.name == "run.json":
-            if meta:
+            if meta is not None:
                 raise ValueError(f"{path}: expected one run per input")
             meta = json.loads(data)
             if not isinstance(meta, dict):
@@ -258,6 +259,7 @@ def load_run(path, seed=None):
             raise ValueError(f"{path}: ambiguous filename {p.name}")
         dest[key] = data
 
+    meta = meta or {}
     fallback = one_seed(meta, seed)
     out = {}
     for target, table in ranks.items():

@@ -4,6 +4,7 @@ import csv
 import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 
@@ -31,6 +32,30 @@ class InterchainHardeningTests(unittest.TestCase):
         for trailer in ("\nLOOP_\n_other.col\n1\n", "\nDATA_next\n", "\nSTOP_\n", "\nSAVE_frame\n", "\nGLOBAL_\n"):
             with self.subTest(trailer=trailer.strip()):
                 self.assertTrue(ic.under_three(_cif("x", rows, trailer)))
+        # Standalone keywords loop_/stop_/global_ must not truncate data tokens like loop_1.
+        cif_loop_tok = (
+            "data_x\nloop_\n_atom_site.label_asym_id\n_atom_site.group_PDB\n_atom_site.label_atom_id\n"
+            "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+            "loop_1 ATOM CA 0 0 0\nB ATOM P 2.0 0 0\n"
+        )
+        self.assertEqual(len(list(ic.atom_rows(cif_loop_tok))), 2)
+        self.assertTrue(ic.under_three(cif_loop_tok.encode()))
+
+    def test_duplicate_run_json_rejected_even_when_first_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tgz = Path(tmp) / "dup_empty_runjson.tgz"
+            cif = _cif("abc", "ATOM CA A 0 0 0 1\nATOM P B 2.5 0 0 1")
+            with tarfile.open(tgz, "w:gz") as tf:
+                for name, data in (
+                    ("a/run.json", b"{}"),
+                    ("b/run.json", b'{"seeds": "7"}'),
+                    ("a/pred/abc/abc.cif", cif),
+                ):
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaisesRegex(ValueError, "expected one run per input"):
+                ic.load_run(tgz)
 
     def test_one_seed_validates_run_json_types(self):
         self.assertEqual(ic.one_seed({"settings": None, "extra": None, "seeds": "7"}, None), 7)
@@ -164,6 +189,16 @@ class ScreenSummaryHardeningTests(unittest.TestCase):
         self.assertIsNone(screen.number(True))
         self.assertIsNone(screen.number(False))
         self.assertEqual(screen.number("0.5"), 0.5)
+
+    def test_write_csv_cleans_up_part_on_error_and_rejects_empty_without_fieldnames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.csv"
+            with self.assertRaises(ValueError):
+                screen.write_csv(out, [{"unexpected": 1}], fieldnames=["mode"])
+            self.assertFalse(out.with_name(out.name + ".part").exists())
+            self.assertFalse(out.exists())
+            with self.assertRaisesRegex(ValueError, "fieldnames required"):
+                screen.write_csv(out, [], fieldnames=None)
 
 
 if __name__ == "__main__":

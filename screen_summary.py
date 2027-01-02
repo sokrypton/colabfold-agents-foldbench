@@ -72,13 +72,22 @@ def sample_rows(task, wanted, raw, ranks, best, failed, unscorable):
 
 
 def write_csv(path, rows, fieldnames=None):
-    fields = list(fieldnames) if fieldnames is not None else list(rows[0])
+    if fieldnames is not None:
+        fields = list(fieldnames)
+    elif rows:
+        fields = list(rows[0])
+    else:
+        raise ValueError("fieldnames required when rows is empty")
     part = path.with_name(path.name + ".part")
-    with part.open("w", newline="") as f:
-        out = csv.DictWriter(f, fieldnames=fields)
-        out.writeheader()
-        out.writerows(rows)
-    os.replace(part, path)
+    try:
+        with part.open("w", newline="") as f:
+            out = csv.DictWriter(f, fieldnames=fields)
+            out.writeheader()
+            out.writerows(rows)
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def write_screen(report, refs, best, want, tables, scored, unscorable, failed, omitted):
