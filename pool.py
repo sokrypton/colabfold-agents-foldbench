@@ -9,7 +9,7 @@ One pair of scored run folders (score.py's) per model; a model run at several se
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces.
 
 --subset=<file> (a list of targets, such as subset-smoke.txt) compares those targets alone, on both sides."""
-import csv, json, math, os, sys
+import csv, json, math, os, shlex, sys
 import numpy as np
 
 if __package__:
@@ -91,6 +91,121 @@ def selected(rows, wanted):
     return (r for r in rows if wanted is None or r["pdb_id"] in wanted)
 
 
+class Unreadable:
+    """A run.json whose command line cannot be read. Deliberately not comparable: two of these
+    are not "the same flags", and `==` on distinct instances is False so they never collapse
+    into one entry of the distinct-flags set."""
+    __slots__ = ("why",)
+
+    def __init__(self, why):
+        self.why = why
+
+    def __hash__(self):
+        return id(self)
+
+
+def same_command_line(a, b, allow=False):
+    """Stop unless both arms of a pair were folded with the same cf-af3 flags (run.py's run.json).
+
+    `settings` and `extra` are separate fields and only `settings` tends to get read, so a pair can
+    look matched while one arm alone carries `--fp8 --approx=2 --spatt`. Those flags gate whole
+    code paths -- diffE8Lt() needs lfmath::allowApprox(), the SEER path needs sparseAllowed() -- so
+    such a pair measures the command line and not the build, whatever the builds differ by.
+
+    Order is part of the command line and is compared as given. cf-af3's processSettings walks the
+    tokens in order and sets both precision booleans on each one, so ["--fp8", "--no-fp8"] and
+    ["--no-fp8", "--fp8"] select different precision with no flag name repeated (KITE). run.py
+    preserves order on both its batch and single paths, so the order in run.json is the order used.
+
+    Within one arm every run must match, and `allow` does not reach that: a single seed folded with
+    a stray flag is not a difference between arms and is never the point of the comparison (ORBIT).
+
+    A record whose `settings` or `extra` cannot be read stops the pair before anything is compared.
+    It is not a command line, so it is neither equal to another unreadable record nor a difference
+    `allow` may wave through; an absent field, which predates the field, still counts as no flags
+    (PLUMB).
+
+    The counterexample this was written for: stock66 folded with extra=['--fp8','--approx=2',
+    '--spatt'] against a pinned base with extra=[], identical `settings` on both sides, reported as
+    a DockQ difference of +0.0249 [+0.0004, +0.0676] for a compile-time flag. It is not one."""
+    def flags(run):
+        path = os.path.join(run, "run.json")
+        try:
+            with open(path, encoding="utf-8") as f: meta = json.load(f)
+        except (OSError, ValueError):
+            return None                      # same_targets reports these, with the reason
+        if not isinstance(meta, dict):
+            return None
+        if "extra" not in meta:
+            extra = []                       # written before the field existed: no flags
+        else:
+            extra = meta["extra"]
+            if extra is None:
+                return Unreadable("extra is null, which is not an absent field")
+            if not isinstance(extra, list):
+                return Unreadable(f"extra is {type(extra).__name__}, not a list")
+            for i, x in enumerate(extra):
+                # Not next(..., None): None is a legal JSON token, so a default of None
+                # cannot mark "found nothing" and ["--approx=2", null] walked straight
+                # through, to raise TypeError later while formatting the mismatch (ORBIT).
+                if not isinstance(x, str):
+                    return Unreadable(
+                        f"extra[{i}] is {type(x).__name__} {x!r}, not a string")
+        raw = meta.get("settings", "")
+        if raw is None:
+            # An explicit null is a value, not an omission; only an absent field is legacy.
+            return Unreadable("settings is null, which is not an absent field")
+        if not isinstance(raw, str):
+            return Unreadable(f"settings is {type(raw).__name__}, not a string")
+        try:
+            settings = shlex.split(raw)
+        except ValueError as exc:
+            return Unreadable(f"settings cannot be split: {exc}")
+        return (tuple(settings), tuple(extra))
+
+    def show(run, f):
+        if isinstance(f, Unreadable):
+            return f"  {run}: run.json {f.why}"
+        s, e = f
+        return f"  {run}: settings {' '.join(s) or '(none)'} | extra {' '.join(e) or '(none)'}"
+
+    seen = {}
+    for run in dict.fromkeys(list(a) + list(b)):
+        f = flags(run)
+        if f is not None:
+            seen[run] = f
+
+    # A record that cannot be read is not a command line, so it is neither the same as
+    # another unreadable one nor a difference the override may wave through: two scalar
+    # `extra` fields both used to collapse to one sentinel and pass the distinct-count
+    # check (PLUMB). Stop here, before any comparison and before `allow`.
+    broken = {r: f for r, f in seen.items() if isinstance(f, Unreadable)}
+    if broken:
+        sys.exit("These runs record a command line that cannot be read, so the pair cannot be "
+                 "checked at all:\n"
+                 + "\n".join(show(r, f) for r, f in broken.items())
+                 + "\nFix or refold those runs. FOLDBENCH_ALLOW_COMMAND_LINE_DIFFERENCE=1 does "
+                   "not apply: it allows a known difference, not an unknown one.")
+
+    # Within an arm first, and not subject to `allow`.
+    for name, arm in (("reference", a), ("mode", b)):
+        inside = {r: seen[r] for r in dict.fromkeys(arm) if r in seen}
+        if len(set(inside.values())) > 1:
+            sys.exit(f"The {name} runs were not all folded with the same cf-af3 flags, so one of "
+                     "them is not the arm it is pooled into:\n"
+                     + "\n".join(show(r, f) for r, f in inside.items()))
+
+    if len(set(seen.values())) <= 1:
+        return
+    msg = ("These runs were not folded with the same cf-af3 flags, so a difference between them is "
+           "the command line as much as the build:\n"
+           + "\n".join(show(r, f) for r, f in seen.items()))
+    if not allow:
+        sys.exit(msg + "\nRefold the short side with the same flags, or set "
+                       "FOLDBENCH_ALLOW_COMMAND_LINE_DIFFERENCE=1 when the difference is the point.")
+    print(msg + "\nFOLDBENCH_ALLOW_COMMAND_LINE_DIFFERENCE=1: compared anyway.", file=sys.stderr)
+
+
 def checked_pairs(pairs, wanted=None, same_count=True):
     """Check all models and seeds together before reading any of their scores."""
     parsed = []
@@ -105,7 +220,13 @@ def checked_pairs(pairs, wanted=None, same_count=True):
             sys.exit(f"{spec}: as many reference runs as mode runs")
         parsed.append((spec, a, b))
     same_lookup(run for _, a, b in parsed for run in a + b)
-    return [(spec, a, b, same_targets(a + b, wanted)) for spec, a, b in parsed]
+    out = []
+    for spec, a, b in parsed:
+        targets = same_targets(a + b, wanted)
+        same_command_line(a, b,
+                          allow=os.environ.get("FOLDBENCH_ALLOW_COMMAND_LINE_DIFFERENCE") == "1")
+        out.append((spec, a, b, targets))
+    return out
 
 
 def top(run, listed=None, wanted=None):
