@@ -510,8 +510,12 @@ if missing:
     for t in missing:
         unscorable[t] = missing[t] - scored_in(selfev, t, self_best)
 
+def ids(keys):
+    return " ".join(sorted(f"{k[0]}:{k[1]}-{k[2]}" for k in keys))
+# scored_ids names what was scored, not just how many: two runs can fall short by the same
+# count on different interfaces, and a count alone cannot tell those apart (pool.py).
 cov = [{"task": t, "asked": len(want[t]), "scored": len(scored[t]), "unscorable": len(unscorable[t]),
-        "unscorable_ids": " ".join(sorted({f"{k[0]}:{k[1]}-{k[2]}" for k in unscorable[t]}))} for t in present]
+        "unscorable_ids": ids(unscorable[t]), "scored_ids": ids(scored[t])} for t in present]
 if args.screen:
     from screen_summary import write_screen
     tables = {t: raw_table(ev, t) for t in present}

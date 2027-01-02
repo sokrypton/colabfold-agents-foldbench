@@ -9,7 +9,7 @@ One pair of scored run folders (score.py's) per model; a model run at several se
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces.
 
 --subset=<file> (a list of targets, such as subset-smoke.txt) compares those targets alone, on both sides."""
-import csv, json, math, os, sys
+import csv, glob, json, math, os, sys
 import numpy as np
 
 if __package__:
@@ -91,6 +91,260 @@ def selected(rows, wanted):
     return (r for r in rows if wanted is None or r["pdb_id"] in wanted)
 
 
+def shortfall_cause(run):
+    """Why a run is short of interfaces, or None when this run's files cannot say.
+
+    None when eval/run/prediction_reference.csv or eval/targets/ is absent, which is what a
+    normal archive looks like. An empty dict means those files were there and named every
+    target, so nothing is missing; None means nothing can be concluded. Treating None as "no
+    cause found" turns every archived run into a shortfall of unknown cause, which is the
+    opposite of what its files support (PLUMB).
+
+    The causes need different remedies, so the guard must not collapse them. The test mirrors the
+    selection score.py makes before it writes prediction_reference.csv, rather than guessing from
+    the presence of a .cif:
+
+      declared failure   status.csv records a non-zero exit for the target. The run itself says
+                         the fold is missing, so pool.py's existing scoring rule counts it; this
+                         is not a scoring bug and rescoring cannot help.
+      fold failed        the target wrote no .cif at all, with nothing in status.csv saying so.
+                         Only folding again helps.
+      provenance unknown the run keeps no pred/ directory. The normal archive has no pred/,
+                         eval/targets/ or coverage.csv, so an absent structure there says
+                         nothing about whether the fold ran (PLUMB): nothing is inferred.
+      incomplete output  samples are on disk but score.py would skip the target anyway: the top
+                         CIF exists and is zero bytes (score.py treats that as failed even at
+                         exit 0), or there is neither a ranking table nor a top CIF. Rescoring
+                         the same inputs skips it again, so it is not a scoring bug.
+      stale reference    the target would pass that selection, yet prediction_reference.csv does
+                         not list it. Rescoring recovers it and costs no GPU.
+
+    The zero-byte and missing-table cases were raised by KITE as a static counterexample to an
+    earlier version of this function, which called any target with a .cif on disk a stale
+    reference and so would have sent the reader to rescore an output that cannot be rescored."""
+    ref = os.path.join(run, "eval", "run", "prediction_reference.csv")
+    tdir = os.path.join(run, "eval", "targets")
+    if not (os.path.isfile(ref) and os.path.isdir(tdir)):
+        return None          # an archive keeps neither: the cause cannot be read at all
+    with open(ref, newline="") as f:
+        listed = {r["pdb_id"] for r in csv.DictReader(f) if r.get("prediction_path")}
+    asked = set()
+    for name in sorted(os.listdir(tdir)):
+        if not name.endswith(".csv"):
+            continue
+        with open(os.path.join(tdir, name), newline="") as f:
+            asked |= {r["pdb_id"] for r in csv.DictReader(f)}
+    failed = set()
+    status = os.path.join(run, "status.csv")
+    if os.path.isfile(status):
+        with open(status, newline="") as f:
+            for r in csv.DictReader(f):
+                if (r.get("exit") or "").strip() not in ("", "0"):
+                    failed.add(r["pdb_id"])
+    out = {}
+    have_pred = os.path.isdir(os.path.join(run, "pred"))
+    for target in sorted(asked - listed):
+        d = os.path.join(run, "pred", target)
+        top = os.path.join(d, target + ".cif")
+        ranks = os.path.join(d, target + "_ranking_scores.csv")
+        any_cif = glob.glob(os.path.join(d, "*.cif"))
+        if target in failed:
+            out[target] = "declared failure"       # status.csv is the run's own word
+        elif not have_pred:
+            out[target] = "provenance unknown"     # an archive keeps no pred/: infer nothing
+        elif not any_cif:
+            out[target] = "fold failed"
+        elif os.path.exists(top) and os.path.getsize(top) == 0:
+            out[target] = "incomplete output"          # score.py counts a zero-byte top as failed
+        elif not os.path.exists(ranks) and not os.path.exists(top):
+            out[target] = "incomplete output"          # samples alone: score.py skips the target
+        else:
+            out[target] = "stale reference"
+    return out
+
+
+def coverage_of(run):
+    """{task: (asked, scored, unscorable, unscorable_ids, scored_ids)} from score.py's coverage.csv,
+    or None if absent. scored_ids is None for a run scored before that column existed.
+
+    asked counts every interface the task table requests, including those score.py declared
+    unscorable: an interface the crystal itself cannot support is absent from every run of the
+    panel, so it is not a shortfall. Callers comparing scored against asked must subtract the
+    declared unscorable ids first, or every healthy run reads as short."""
+    path = os.path.join(run, "coverage.csv")
+    if not os.path.isfile(path):
+        return None
+    out = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            ids = tuple(sorted(row.get("unscorable_ids", "").split()))
+            # the numeric column is the authority: a truncated or absent id list must not
+            # turn a declared unscorable into a shortfall (KITE)
+            unscorable = int(row.get("unscorable") or len(ids))
+            if ids and len(ids) != unscorable:
+                sys.exit("%s: coverage.csv says unscorable %d for %s but names %d ids"
+                         % (run, unscorable, row["task"], len(ids)))
+            raw = row.get("scored_ids")
+            named = tuple(sorted(raw.split())) if raw is not None else None
+            if named is not None and len(named) != int(row["scored"]):
+                sys.exit("%s: coverage.csv says scored %s for %s but names %d ids"
+                         % (run, row["scored"], row["task"], len(named)))
+            out[row["task"]] = (int(row["asked"]), int(row["scored"]), unscorable, ids, named)
+    return out
+
+
+def _of_wanted(named, wanted):
+    """The ids of `named` whose target is in `wanted` (every id when wanted is None)."""
+    if wanted is None:
+        return set(named)
+    return {i for i in named if i.split(":", 1)[0] in wanted}
+
+
+def _shortfall_lines(run, cov, wanted):
+    """One line per task this run did not finish, and what to do about each."""
+    short = ", ".join(
+        "%s %d/%d" % (t, scored, asked - unscorable)
+        for t, (asked, scored, unscorable, _, _) in sorted(cov.items())
+        if scored + unscorable != asked)
+    if not short:
+        return []
+    lines = ["  " + run + ": " + short]
+    cause = shortfall_cause(run) or {}
+    for why, what in (("stale reference", "rescore, the fold is on disk"),
+                      ("declared failure", "the run records a non-zero exit, counted as a miss"),
+                      ("fold failed", "never folded, rescoring cannot help"),
+                      ("incomplete output", "incomplete output, rescoring skips it again"),
+                      ("provenance unknown", "no pred/ in this run, so nothing is inferred")):
+        names = sorted(t for t, w in cause.items() if w == why)
+        if names:
+            lines.append("      " + what + ": " + ", ".join(names))
+    if not cause:
+        lines.append("      cause not determined from this run's files")
+    return lines
+
+
+def _diagnosable(run):
+    """Whether a shortfall of this run needs acting on, or belongs to the scoring rule instead.
+
+    False only when the run declared the whole shortfall itself, through a non-zero exit in
+    status.csv: the fold is known to be missing, pool.py's existing rule counts the miss, and
+    there is no stale input to repair (PLUMB).
+
+    A run whose cause cannot be read at all -- an archive keeps no eval/targets/ or pred/ --
+    is still short by its OWN coverage.csv, which is a recorded fact and not an inference from
+    an absent structure, so it is reported with the cause left open."""
+    cause = shortfall_cause(run)
+    if not cause:
+        return True
+    return not all(w in ("declared failure", "provenance unknown") for w in cause.values())
+
+
+def same_coverage(a, b, wanted, allow=False):
+    """Stop unless the two arms of ONE pair scored the same interfaces of the targets compared.
+
+    An interface that even the crystal cannot score is a property of the target, so it is the
+    same in every run and coverage.csv names it. Any OTHER shortfall belongs to the run: a
+    prediction missing from prediction_reference.csv can make FoldBench's evaluator raise on an
+    absent path, the interface is dropped, and score.py still reports unscorable 0 and exits 0.
+    compare.py then leaves it out of the mean and pool.py out of the share, so a run scored on
+    fewer interfaces than its pair is compared without a word.
+
+    Each arm is checked against its OWN request before the two are compared with each other: two
+    arms short of the SAME interface present equal sets, and comparing sets alone returned early
+    and passed them (ORBIT). A shortfall the run declares itself, through a non-zero exit in
+    status.csv, stays with the existing scoring rule instead; a run with no pred/ directory, as
+    in a normal archive, supports no inference at all (PLUMB).
+
+    Checked per pair and against the targets that pair compares: a run scored over a wider panel
+    than --subset asks for is not short, it is wider, and grouping every model of every pair
+    together reported that as a difference (PLUMB). Where coverage.csv names the scored
+    interfaces the check is exact; where it does not, counts alone cannot distinguish two runs
+    short by the same number on different interfaces, and the message says so."""
+    runs = list(dict.fromkeys(list(a) + list(b)))
+    cov = {r: c for r, c in ((r, coverage_of(r)) for r in runs) if c is not None}
+    if len(cov) < 2:
+        return                              # runs scored before coverage.csv
+    named = {r: c for r, c in cov.items() if all(v[4] is not None for v in c.values())}
+
+    # Each arm against its OWN request first, before the two are compared with each other.
+    # Two runs short of the same interface present equal sets and returned early here, while
+    # each of them was stale: T1 and T2 asked, T2 missing from both prediction lists, both
+    # exit 0, PASS reported on one interface (ORBIT). A shortfall the run itself declares --
+    # status.csv records a non-zero exit -- is exempt: the fold is known to be missing, so it
+    # belongs to the existing scoring rule rather than to this diagnostic, and a run that keeps
+    # no pred/ lets nothing be inferred at all (PLUMB).
+    exact = len(named) == len(cov)
+
+    # Between the arms first, where coverage.csv names the interfaces: this is the exact check
+    # and it is the one that can name what differs.
+    if exact:
+        keys = {}
+        for run, c in named.items():
+            sel = frozenset((t, i) for t, v in c.items() for i in _of_wanted(v[4], wanted))
+            keys.setdefault(sel, []).append(run)
+        if len(keys) > 1:
+            groups = []
+            for sel, members in sorted(keys.items(), key=lambda kv: -len(kv[1])):
+                groups.append("  " + ", ".join(members) + ": %d interfaces scored" % len(sel))
+            every = set.union(*(set(s) for s in keys))
+            for sel, members in keys.items():
+                absent = sorted("%s %s" % (t, i) for t, i in every - set(sel))
+                if absent:
+                    groups.append("    missing from " + ", ".join(members) + ": "
+                                  + ", ".join(absent[:8])
+                                  + (" (+%d more)" % (len(absent) - 8) if len(absent) > 8 else ""))
+            for run in named:
+                groups += _shortfall_lines(run, cov[run], wanted)
+            _stop(["These runs did not score the same interfaces, so the comparison would "
+                   "silently rest", "on the interfaces they share."], groups, allow)
+
+    # Then each arm against its OWN request. Reached when the two arms named the SAME
+    # interfaces -- equal sets returned here and passed a pair where each arm was stale on the
+    # same target, which reported PASS on the one interface both had (ORBIT) -- and when
+    # coverage.csv does not name them at all, where counts are all this run's files support.
+    # A shortfall the run declares itself, through a non-zero exit in status.csv, is exempt:
+    # the fold is known to be missing and belongs to the existing scoring rule rather than to
+    # this diagnostic. A run with no pred/ directory, as in a normal archive, supports no
+    # inference at all (PLUMB).
+    own = []
+    for run, c in cov.items():
+        if not any(s + u != k for k, s, u, _, _ in c.values()):
+            continue
+        if not _diagnosable(run):
+            continue
+        own += _shortfall_lines(run, c, wanted)
+    if own:
+        head = ["A run did not score every interface it was asked for, so its own arm rests on "
+                "fewer", "interfaces than the pair compares, whether or not the other arm is "
+                "short of the same ones."]
+        if not exact:
+            head += ["These runs were scored before coverage.csv named the scored interfaces,",
+                     "so this check can only establish that each run is short of its OWN",
+                     "request: it cannot tell two arms short by the same count on DIFFERENT",
+                     "interfaces apart. Rescore with a current score.py for the exact check."]
+        _stop(head, own, allow)
+
+
+def _stop(head, groups, allow):
+    """Print or exit with a coverage message, naming what each denominator would then be."""
+    message = "\n".join(head + [
+        "Each short run is listed with the cause of its shortfall: a stale",
+        "eval/run/prediction_reference.csv is repaired by score.py alone and needs no GPU, while a",
+        "fold that never ran needs the fold. An interface unscorable even for the crystal is shared",
+        "by every run and does not appear here.",
+        "A one-sided score is not dropped the same way by each number, so comparing anyway is not",
+        "one comparison on a smaller panel (KITE): compare.py's mean uses the INTERSECTION of the",
+        "two arms, its share of acceptable uses the REFERENCE arm's keys, and pool.py's share uses",
+        "the UNION. An interface only one arm scored therefore leaves the mean, counts against the",
+        "share when the reference has it, and counts in pool's denominator either way.",
+        "Set FOLDBENCH_ALLOW_COVERAGE_DIFFERENCE=1 to compare anyway.",
+    ] + groups)
+    if allow:
+        print(message, file=sys.stderr)
+        return
+    sys.exit(message)
+
+
 def checked_pairs(pairs, wanted=None, same_count=True):
     """Check all models and seeds together before reading any of their scores."""
     parsed = []
@@ -105,7 +359,13 @@ def checked_pairs(pairs, wanted=None, same_count=True):
             sys.exit(f"{spec}: as many reference runs as mode runs")
         parsed.append((spec, a, b))
     same_lookup(run for _, a, b in parsed for run in a + b)
-    return [(spec, a, b, same_targets(a + b, wanted)) for spec, a, b in parsed]
+    out = []
+    for spec, a, b in parsed:
+        targets = same_targets(a + b, wanted)
+        same_coverage(a, b, targets,
+                      allow=os.environ.get("FOLDBENCH_ALLOW_COVERAGE_DIFFERENCE") == "1")
+        out.append((spec, a, b, targets))
+    return out
 
 
 def top(run, listed=None, wanted=None):

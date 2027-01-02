@@ -464,7 +464,12 @@ In the chat: the card, the build lines, the number of folded targets in each run
 Use the files below for completed runs, adjusting the pattern to your round. The `eval/post` folder also contains structures.
 
 ```bash
-tar -czf R1-tables.tgz runs/R1-*/run.json runs/R1-*/summary.csv \
+tar -czf R1-tables.tgz runs/R1-*/run.json runs/R1-*/summary.csv runs/R1-*/coverage.csv \
   runs/R1-*/eval/lookup.txt runs/R1-*/eval/run/prediction_reference.csv \
   runs/R1-*/eval/run/raw/*.csv runs/R1-*/eval/run/detail runs/R1-*/status.csv
 ```
+
+`coverage.csv` is in that list so a reader can see how many interfaces each run actually scored.
+It does not carry `pred/` or `eval/targets/`, so an unpacked archive cannot say *why* a run is
+short: `pool.shortfall_cause` returns `None` there and the guard reports the shortfall with the
+cause left open, rather than reading an absent structure as a failed fold.
