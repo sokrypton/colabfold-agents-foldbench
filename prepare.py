@@ -19,6 +19,7 @@ from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 
 SEEDS = ["42", "66", "101", "2024", "8888"]      # FoldBench's five (every published input carries them)
+CCD = None
 
 
 def foldbench_form(job):
@@ -50,9 +51,10 @@ def upper_ids(cif):
                                  include_water=False, include_other=False, include_bonds=True)
     struc = struc.generate_bioassembly(None)
     ids = list(struc.group_by_chain.chain_id)
-    if all(i.isalpha() and i.isupper() for i in ids):
+    is_af3_id = lambda s: s.isascii() and s.isalpha() and s.isupper()
+    if all(is_af3_id(i) for i in ids):
         return None
-    taken = {i for i in ids if i.isalpha() and i.isupper()}
+    taken = {i for i in ids if is_af3_id(i)}
     def name(n):
         s = ""
         while True:
@@ -62,7 +64,7 @@ def upper_ids(cif):
                 return s
     rename, n = {}, 0
     for i in ids:
-        if i in taken:
+        if i in taken or i in rename:
             continue
         while name(n) in taken:
             n += 1
@@ -96,56 +98,83 @@ def describe(job):
     return d
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--foldbench", required=True, help="a FoldBench clone (its targets/)")
-ap.add_argument("--truth", required=True, help="the ground-truth mmCIF directory (FoldBench's referenced CIFs)")
-ap.add_argument("--out", required=True)
-args = ap.parse_args()
-CCD = chemical_components.Ccd()
-os.makedirs(os.path.join(args.out, "jobs"), exist_ok=True)
-
-tasks = {}
-for path in sorted(glob.glob(os.path.join(glob.escape(args.foldbench), "targets", "*.csv"))):
-    task = os.path.basename(path)[:-4]
-    for row in csv.DictReader(open(path)):
-        tasks.setdefault(row["pdb_id"], set()).add(task)
-
-rows, failed = [], []
-for i, pdb_id in enumerate(sorted(tasks)):
-    cif = os.path.join(args.truth, f"{pdb_id}.cif")
+def _write_atomic(path, writer):
+    part = path + ".part"
     try:
-        text = open(cif).read()
-        try:
-            parsed = folding_input.Input.from_mmcif(text, CCD)
-        except ValueError as e:
-            if "IDs must be upper case letters" not in str(e):
-                raise
-            parsed = folding_input.Input.from_mmcif(upper_ids(text), CCD)
-        job = foldbench_form(json.loads(parsed.to_json()))
-    except Exception as e:      # (reported, not fatal: one structure AF3 cannot read must not stop the other 1,500)
-        failed.append((pdb_id, f"{type(e).__name__}: {e}"))
-        continue
-    job["name"] = pdb_id
-    job_path = os.path.join(args.out, "jobs", f"{pdb_id}.json")
-    job_part = job_path + ".part"
-    with open(job_part, "w") as jf:
-        json.dump(job, jf, indent=1)
-    os.replace(job_part, job_path)
-    rows.append({"pdb_id": pdb_id, "tasks": " ".join(sorted(tasks[pdb_id])), **describe(job),
-                 "bonded_pairs": len(job.get("bondedAtomPairs") or [])})
-    if (i + 1) % 100 == 0:
-        print(f"{i + 1} / {len(tasks)}", flush=True)
+        writer(part)
+        os.replace(part, path)
+    except BaseException:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        raise
 
-print(f"{len(rows)} jobs written, {len(failed)} failed")
-for pdb_id, why in failed:
-    print(f"  FAILED {pdb_id}: {why[:200]}")
-if rows:
-    manifest_path = os.path.join(args.out, "manifest.csv")
-    manifest_part = manifest_path + ".part"
-    with open(manifest_part, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
-    os.replace(manifest_part, manifest_path)
-if failed or not rows:
-    sys.exit(1)
+
+def main(argv=None):
+    global CCD
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--foldbench", required=True, help="a FoldBench clone (its targets/)")
+    ap.add_argument("--truth", required=True, help="the ground-truth mmCIF directory (FoldBench's referenced CIFs)")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+    CCD = chemical_components.Ccd()
+    os.makedirs(os.path.join(args.out, "jobs"), exist_ok=True)
+
+    tasks = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(args.foldbench), "targets", "*.csv"))):
+        task = os.path.basename(path)[:-4]
+        with open(path, newline="") as tf:
+            for row in csv.DictReader(tf):
+                pdb_id = (row.get("pdb_id") or "").strip()
+                if pdb_id:
+                    tasks.setdefault(pdb_id, set()).add(task)
+
+    rows, failed = [], []
+    for i, pdb_id in enumerate(sorted(tasks)):
+        cif = os.path.join(args.truth, f"{pdb_id}.cif")
+        try:
+            with open(cif) as cf:
+                text = cf.read()
+            try:
+                parsed = folding_input.Input.from_mmcif(text, CCD)
+            except ValueError as e:
+                if "IDs must be upper case letters" not in str(e):
+                    raise
+                renamed = upper_ids(text)
+                if renamed is None:
+                    raise
+                parsed = folding_input.Input.from_mmcif(renamed, CCD)
+            job = foldbench_form(json.loads(parsed.to_json()))
+        except Exception as e:      # (reported, not fatal: one structure AF3 cannot read must not stop the other 1,500)
+            failed.append((pdb_id, f"{type(e).__name__}: {e}"))
+            continue
+        job["name"] = pdb_id
+        job_path = os.path.join(args.out, "jobs", f"{pdb_id}.json")
+        def _dump_job(part, _job=job):
+            with open(part, "w") as jf:
+                json.dump(_job, jf, indent=1)
+        _write_atomic(job_path, _dump_job)
+        rows.append({"pdb_id": pdb_id, "tasks": " ".join(sorted(tasks[pdb_id])), **describe(job),
+                     "bonded_pairs": len(job.get("bondedAtomPairs") or [])})
+        if (i + 1) % 100 == 0:
+            print(f"{i + 1} / {len(tasks)}", flush=True)
+
+    print(f"{len(rows)} jobs written, {len(failed)} failed")
+    for pdb_id, why in failed:
+        print(f"  FAILED {pdb_id}: {why[:200]}")
+    if rows:
+        manifest_path = os.path.join(args.out, "manifest.csv")
+        def _write_manifest(part):
+            with open(part, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0]))
+                w.writeheader()
+                w.writerows(rows)
+        _write_atomic(manifest_path, _write_manifest)
+    if failed or not rows:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

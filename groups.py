@@ -32,12 +32,38 @@ def group(hits, seeds):
     return "easy" if hits == seeds else "none" if not hits else "hard" if hits == 1 else "medium"
 
 
+def _write_atomic(path, writer):
+    part = path + ".part"
+    try:
+        writer(part)
+        os.replace(part, path)
+    except BaseException:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        raise
+
+
+def _write_text_atomic(path, text):
+    def _writer(part):
+        with open(part, "w") as f:
+            f.write(text)
+    _write_atomic(path, _writer)
+
+
 def main():
-    runs = sorted(glob.glob(os.path.join(HERE, "reference/stock-*-s*")))
+    runs = sorted(glob.glob(os.path.join(glob.escape(HERE), "reference/stock-*-s*")))
+    if not runs:
+        raise SystemExit(f"{os.path.join(HERE, 'reference')}: no stock-*-s* reference runs found")
     with open(os.path.join(runs[0], "run.json")) as rf:
         asked = set(json.load(rf)["targets"])
     with open(os.path.join(HERE, "manifest.csv")) as mf:
         about = {r["pdb_id"]: r for r in csv.DictReader(mf)}
+    missing = sorted(t for t in asked if t not in about)
+    if missing:
+        raise SystemExit(f"targets missing from manifest.csv: {', '.join(missing[:5])}")
     out = []
     for score, top, hit, kinds in (("dockq", lambda r: pool.top(r), lambda v: v >= pool.CUT, KINDS),
                                    ("ligand", ligands.top, ligands.success, ("interface_protein_ligand",))):
@@ -54,16 +80,20 @@ def main():
                             seeds=len(v), hits=sum(map(all, v)), interfaces=max(map(len, v), default=0),
                             interface_hits=sum(map(sum, v)), interface_scores=sum(map(len, v)),
                             group=(group(sum(map(all, v)), len(runs)) if v else "unscored")))
-    with open(os.path.join(HERE, "groups.csv"), "w", newline="") as f:
-        w = csv.DictWriter(f, list(out[0]), lineterminator="\n"); w.writeheader(); w.writerows(out)
+    if not out:
+        raise SystemExit("no scored targets matched reference runs")
+    def _write_groups(part):
+        with open(part, "w", newline="") as f:
+            w = csv.DictWriter(f, list(out[0]), lineterminator="\n"); w.writeheader(); w.writerows(out)
+    _write_atomic(os.path.join(HERE, "groups.csv"), _write_groups)
     quick = []
     for kind in sorted({r["kind"] for r in out}):
         easy = sorted((r for r in out if r["kind"] == kind and r["group"] == "easy" and r["seeds"] == len(runs)), key=lambda r: int(about[r["target"]]["tokens"]))
         quick += [r["target"] for r in easy[:5 if kind == "protein_ligand" else 2]]
     quick = sorted(set(quick), key=lambda t: int(about[t]["tokens"]))
-    with open(os.path.join(HERE, "subset-quick.txt"), "w") as f: f.write("\n".join(quick) + "\n")
+    _write_text_atomic(os.path.join(HERE, "subset-quick.txt"), "\n".join(quick) + "\n")
     long = sorted({r["target"] for r in out if r["group"] in ("easy", "medium") and 769 <= r["tokens"] <= 2048}, key=lambda t: int(about[t]["model_tokens"]))
-    with open(os.path.join(HERE, "subset-long.txt"), "w") as f: f.write("\n".join(long) + "\n")
+    _write_text_atomic(os.path.join(HERE, "subset-long.txt"), "\n".join(long) + "\n")
     for score in ("dockq", "ligand"):
         n = [r["group"] for r in out if r["score"] == score]
         print(score, len(n), {g: n.count(g) for g in ("easy", "medium", "hard", "none", "unscored")})
