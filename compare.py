@@ -33,8 +33,15 @@ DRAWS, CHUNK = 20000, 1000
 
 
 def interval(rows, rng):
+    rows = np.asarray(rows, dtype=float)
+    if rows.ndim != 2 or rows.shape[1] != 2 or len(rows) == 0:
+        raise ValueError("expected a non-empty (n, 2) array for bootstrap interval")
+    if not np.all(np.isfinite(rows)):
+        raise ValueError("non-finite values in bootstrap interval rows")
     s = np.concatenate([rows[rng.integers(len(rows), size=(CHUNK, len(rows)))].sum(1) for _ in range(DRAWS // CHUNK)])
     s = s[s[:, 0] > 0]
+    if len(s) == 0:
+        raise ValueError("no positive-weight resamples for bootstrap interval")
     return np.percentile(s[:, 1] / s[:, 0], (2.5, 97.5))
 
 

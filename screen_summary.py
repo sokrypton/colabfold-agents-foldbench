@@ -1,6 +1,7 @@
 """Diagnostic interface tables. Never call FoldBench's drop-before-rank summary here."""
 import csv
 import math
+import os
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean
@@ -10,8 +11,17 @@ if __package__:
 else:
     from foldbench_eval import SCREEN, interface_key as key, sample_id
 
+SAMPLE_FIELDS = ["mode", "task", "pdb_id", "interface_chain_id_1", "interface_chain_id_2",
+                 "seed", "sample", "ranking_score", "ranked", "selected", "status",
+                 "self_check_failed", "dockq_score", "ligand_id", "rmsd", "lddt-pli", "hit"]
+SUMMARY_FIELDS = ["mode", "task", "asked", "unscorable", "unavailable",
+                  "ranked_scored", "ranked_hits", "ranked_mean_dockq",
+                  "all_scored", "all_hits", "all_mean_dockq"]
+
 
 def number(value, hi=1):
+    if isinstance(value, bool):
+        return None
     try:
         v = float(value)
     except (ValueError, TypeError):
@@ -61,11 +71,14 @@ def sample_rows(task, wanted, raw, ranks, best, failed, unscorable):
                        rmsd=rmsd, **{"lddt-pli": pli}, hit=hit)
 
 
-def write_csv(path, rows):
-    with path.open("w", newline="") as f:
-        out = csv.DictWriter(f, fieldnames=list(rows[0]))
+def write_csv(path, rows, fieldnames=None):
+    fields = list(fieldnames) if fieldnames is not None else list(rows[0])
+    part = path.with_name(path.name + ".part")
+    with part.open("w", newline="") as f:
+        out = csv.DictWriter(f, fieldnames=fields)
         out.writeheader()
         out.writerows(rows)
+    os.replace(part, path)
 
 
 def write_screen(report, refs, best, want, tables, scored, unscorable, failed, omitted):
@@ -90,5 +103,5 @@ def write_screen(report, refs, best, want, tables, scored, unscorable, failed, o
         summary.append(line)
     for task, count in omitted.items():
         summary.append(dict(mode=SCREEN, task=task, asked=count, unavailable="monomer lDDT"))
-    write_csv(Path(report) / "samples.csv", samples)
-    write_csv(Path(report) / "screen.csv", summary)
+    write_csv(Path(report) / "samples.csv", samples, SAMPLE_FIELDS)
+    write_csv(Path(report) / "screen.csv", summary, SUMMARY_FIELDS)

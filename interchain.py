@@ -50,7 +50,7 @@ def atom_rows(text):
     pending = []
     while line:
         raw = line.strip()
-        if raw.startswith(("#", "_", "loop_", "stop_", "data_")):
+        if raw.startswith(("#", "_")) or raw.lower().startswith(("loop_", "stop_", "data_", "save_", "global_")):
             break
         values = raw.split()
         if pending or len(values) != len(fields):
@@ -125,9 +125,21 @@ def files(path, wanted):
 def one_seed(meta, fallback):
     """Recover single-seed filenames without guessing a seed from a directory name."""
     seeds = meta.get("seeds")
-    flags = shlex.split(meta.get("settings", "")) + meta.get("extra", [])
+    settings = meta.get("settings", "")
+    if settings is None:
+        settings = ""
+    if not isinstance(settings, str):
+        raise ValueError("invalid run.json settings")
+    extra = meta.get("extra", [])
+    if extra is None:
+        extra = []
+    if not isinstance(extra, list) or not all(isinstance(arg, str) for arg in extra):
+        raise ValueError("invalid run.json extra flags")
+    flags = shlex.split(settings) + extra
     choices = [f.split("=", 1)[1] for f in flags if f.startswith(("--seed=", "--seeds="))]
     if seeds not in (None, "", "the input's"):
+        if isinstance(seeds, bool):
+            raise ValueError(f"invalid run.json seeds {seeds!r}")
         choices.append(seeds)
     if fallback is not None:
         choices.append(fallback)
@@ -135,6 +147,8 @@ def one_seed(meta, fallback):
     for value in choices:
         items = value if isinstance(value, list) else str(value).split(",")
         for item in items:
+            if isinstance(item, bool):
+                raise ValueError(f"invalid run.json seeds {value!r}")
             found.add(integer_id({"pdb_id": "run", "seed": item}, "seed"))
     if len(found) > 1 and fallback is not None:
         raise ValueError("--seed disagrees with run metadata")
@@ -192,14 +206,25 @@ def load_run(path, seed=None):
     for p, data in files(path, wanted):
         if p.name == "status.csv":
             # Like score.py, allow archived targets without a status row.
-            for row in csv.DictReader(io.StringIO(data.decode())):
+            # Match run.py's last-row-wins semantics when a resumed status table lists a target twice.
+            reader = csv.DictReader(io.StringIO(data.decode()))
+            if not reader.fieldnames or not {"pdb_id", "exit"} <= set(reader.fieldnames):
+                raise ValueError(f"{path}: malformed status.csv header")
+            for row in reader:
+                if None in row or row.get("pdb_id") is None or row.get("exit") is None or not row["pdb_id"].strip():
+                    raise ValueError(f"{path}: malformed status.csv row")
+                target_dir = p.parent / "pred" / row["pdb_id"]
                 if row["exit"] != "0":
-                    failed.add(p.parent / "pred" / row["pdb_id"])
+                    failed.add(target_dir)
+                else:
+                    failed.discard(target_dir)
             continue
         if p.name == "run.json":
             if meta:
                 raise ValueError(f"{path}: expected one run per input")
             meta = json.loads(data)
+            if not isinstance(meta, dict):
+                raise ValueError(f"{path}: expected JSON object in run.json")
             continue
         if p in members:
             raise ValueError(f"{path}: duplicate member {p}")
@@ -284,9 +309,11 @@ def load_csv(path):
         if reader.fieldnames != FIELDS:
             raise ValueError(f"{path}: expected interchain.py CSV")
         for r in reader:
+            if None in r or any(r[k] is None for k in FIELDS):
+                raise ValueError(f"{path}: malformed CSV row")
             key = r["pdb_id"], int(r["seed"]) if r["seed"] else None, int(r["sample"])
             runsample = runs[r["run"]]
-            if (not r["run"] or not key[0] or key in runsample or
+            if (not r["run"].strip() or not key[0].strip() or key in runsample or
                     any(r[k] not in ("0", "1") for k in ("under_3A", "top"))):
                 raise ValueError(f"{path}: invalid or duplicate sample {key}")
             runsample[key] = r["under_3A"] == "1", r["top"] == "1"
