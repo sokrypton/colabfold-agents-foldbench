@@ -44,7 +44,7 @@ def _child(argv):
             sys.stdout.flush()
             sys.stderr.flush()
         finally:
-            os._exit(rc & 0xFF)
+            os._exit(((rc & 0xFF) or 1) if rc else 0)
 
 
 for _line in _fin:

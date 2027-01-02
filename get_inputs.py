@@ -43,6 +43,8 @@ def get(name, digest, size, tmp, args):
     """The archive's path, downloaded to tmp unless --archives has it, its sha256 checked."""
     if args.archives:
         archive = os.path.join(args.archives, name)
+        if not os.path.isfile(archive):
+            sys.exit(f"{archive}: archive not found")
     else:
         archive = os.path.join(tmp, name)
         print(f"downloading {URL}{name} ({size})", flush=True)
@@ -58,9 +60,11 @@ def fetch_scorer(args):
     out = os.path.join(HERE, "scorer")
     ready = os.path.join(out, "ready")              # (says which archive, and where: its programs hold their own path)
     want = f"{digest} {out}\n"
-    if os.path.isfile(ready) and open(ready).read() == want:
-        print(f"scorer ready, in {out}")
-        return
+    if os.path.isfile(ready):
+        with open(ready) as rf:
+            if rf.read() == want:
+                print(f"scorer ready, in {out}")
+                return
     if len(out.split()) != 1:
         sys.exit(f"{out}: FoldBench's scripts do not work from a folder with a space in its path. Move this repository, or use --no-scorer")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -82,8 +86,16 @@ def fetch_scorer(args):
 
 
 def fetch(what, archive_name, digest, sums, size, args):
+    want = {}
     with open(os.path.join(HERE, sums)) as f:
-        want = {name: d for d, name in (line.split() for line in f)}
+        for lineno, line in enumerate(f, 1):
+            parts = line.split()
+            if not parts:
+                continue
+            if len(parts) != 2:
+                sys.exit(f"{sums}:{lineno}: malformed checksum line")
+            d, name = parts
+            want[name] = d
     out = os.path.join(args.data, what)
     os.makedirs(out, exist_ok=True)
 
@@ -113,7 +125,18 @@ def main():
     args = ap.parse_args()
     for one in SETS:
         fetch(*one, args)
-    shutil.copyfile(os.path.join(HERE, "manifest.csv"), os.path.join(args.data, "manifest.csv"))
+    dst_manifest = os.path.join(args.data, "manifest.csv")
+    tmp_manifest = dst_manifest + ".part"
+    try:
+        shutil.copyfile(os.path.join(HERE, "manifest.csv"), tmp_manifest)
+        os.replace(tmp_manifest, dst_manifest)
+    except BaseException:
+        if os.path.exists(tmp_manifest):
+            try:
+                os.remove(tmp_manifest)
+            except OSError:
+                pass
+        raise
     if not args.no_scorer:
         fetch_scorer(args)
 

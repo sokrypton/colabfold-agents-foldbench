@@ -23,13 +23,25 @@ SEED = 20261219
 def select_subset(rows, scale):
     if not math.isfinite(scale) or scale < 0:
         raise ValueError(f"--scale must be finite and >= 0, got {scale!r}")
+    parsed = []
+    for idx, r in enumerate(rows, 1):
+        pdb_id = r.get("pdb_id")
+        tasks = r.get("tasks")
+        raw_tokens = r.get("tokens")
+        if not pdb_id or tasks is None or raw_tokens is None:
+            raise ValueError(f"manifest row {idx}: missing required pdb_id/tasks/tokens field")
+        try:
+            tokens = int(raw_tokens)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"manifest row {idx} ({pdb_id}): invalid tokens {raw_tokens!r}") from exc
+        parsed.append((pdb_id, tokens, set(tasks.split())))
     chosen = set()
     for task, n in PER_TASK.items():
-        pool = sorted((r for r in rows if task in r["tasks"].split()), key=lambda r: (int(r["tokens"]), r["pdb_id"]))
+        pool = sorted((r for r in parsed if task in r[2]), key=lambda r: (r[1], r[0]))
         if not pool:
             continue
         if scale == 0:
-            chosen.update(r["pdb_id"] for r in pool)
+            chosen.update(r[0] for r in pool)
             continue
         want = max(1, round(n * scale))
         rng = random.Random(f"{SEED}-{task}")
@@ -37,14 +49,14 @@ def select_subset(rows, scale):
         added = 0
         for q, part in enumerate(quart):
             k = want // 4 + (1 if q < want % 4 else 0)
-            free = [r for r in part if r["pdb_id"] not in chosen]
+            free = [r for r in part if r[0] not in chosen]
             take = rng.sample(free, min(k, len(free)))
-            chosen.update(r["pdb_id"] for r in take)
+            chosen.update(r[0] for r in take)
             added += len(take)
         if added < want:
-            free = [r for r in pool if r["pdb_id"] not in chosen]
+            free = [r for r in pool if r[0] not in chosen]
             if free:
-                chosen.update(r["pdb_id"] for r in rng.sample(free, min(want - added, len(free))))
+                chosen.update(r[0] for r in rng.sample(free, min(want - added, len(free))))
     return sorted(chosen)
 
 
@@ -70,9 +82,17 @@ def main(argv=None):
         sys.exit("subset is empty: no targets matched")
     chosen = set(picked)
     tmp = args.out + ".part"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(picked) + "\n")
-    os.replace(tmp, args.out)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(picked) + "\n")
+        os.replace(tmp, args.out)
+    except BaseException:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
     tok = sorted(int(r["tokens"]) for r in rows if r["pdb_id"] in chosen)
     print(f"{len(picked)} targets, tokens {tok[0]}..{tok[-1]} (median {tok[len(tok) // 2]})")
     for task in PER_TASK:
