@@ -58,7 +58,13 @@ class ResumeTests(unittest.TestCase):
             driver.cuDeviceTotalMem_v2.side_effect = get_memory
             self.assertEqual(run._gpu("."), "Example MIG, 10240 MiB")
 
+    def make_inputs(self, *targets):
+        (self.root / "inputs").mkdir()
+        for target in targets:
+            (self.root / "inputs" / (target + ".json")).write_text("{}")
+
     def test_rebuild_during_a_fold_stops_the_run(self):
+        self.make_inputs("T1", "T2")
         folder = self.root / "folds"
         binary = self.root / "cf-af3"
         binary.write_text("A")
@@ -107,7 +113,56 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(meta.read_bytes(), before)
             fold.assert_not_called()
 
+    def test_changed_input_stops_resume_before_reusing_a_prediction(self):
+        self.make_inputs("T1", "T2")
+        folder = self.root / "folds"
+        binary = self.root / "cf-af3"
+        binary.write_text("fixture")
+        subset = self.root / "subset.txt"
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
+        args = [f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x", "--no-batch"]
+
+        def fold(cmd, **kwargs):
+            out = Path(next(arg[6:] for arg in cmd if arg.startswith("--out=")))
+            out.write_text("fold")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def submit(data, targets, expected):
+            subset.write_text(targets)
+            with mock.patch.object(run, "_sh", return_value=None), mock.patch.object(run, "_gpu", return_value=None), \
+                 mock.patch.object(run.subprocess, "run", side_effect=fold) as calls, \
+                 mock.patch("sys.stdout", new=io.StringIO()), self.assertRaises(SystemExit) as stop:
+                run.main([f"--data={data}", *args])
+            self.assertEqual(stop.exception.code, expected)
+            return calls.call_count
+
+        self.assertEqual(submit(self.root, "T1", 0), 1)
+        marker = folder / "eval/lookup.txt"
+        marker.parent.mkdir()
+        marker.write_text("ready")
+        files = [marker, folder / "run.json", folder / "status.csv", folder / "pred/T1/T1.cif"]
+        before = [p.read_bytes() for p in files]
+        moved = self.root / "copy"
+        (moved / "inputs").mkdir(parents=True)
+        (moved / "manifest.csv").write_bytes((self.root / "manifest.csv").read_bytes())
+        t1 = moved / "inputs/T1.json"
+        t1.write_text("{}")
+        self.assertEqual(submit(moved, "T1", 0), 0)
+        t1.write_text("[]")
+        (moved / "inputs/T2.json").write_text("{}")
+        for targets in ("T1", "T1 T2", "T2"):
+            self.assertEqual(submit(moved, targets, "T1: input changed, use a new --run folder"), 0)
+            self.assertEqual([p.read_bytes() for p in files], before)
+        t1.write_text("{}")
+        self.assertEqual(submit(moved, "T2", 0), 1)
+        metadata = json.loads((folder / "run.json").read_text())
+        self.assertEqual(set(metadata["input_sha256"]), {"T1", "T2"})
+        t1.unlink()  # A partial copy can still resume the targets it contains.
+        self.assertEqual(submit(moved, "T2", 0), 0)
+        self.assertEqual(json.loads((folder / "run.json").read_text()), metadata)
+
     def test_retry_or_extension_invalidates_the_old_evaluation(self):
+        self.make_inputs("T1", "T2")
         folder = self.root / "folds"
         binary = self.root / "cf-af3"
         binary.write_text("fixture")
@@ -153,10 +208,14 @@ class ResumeTests(unittest.TestCase):
         screen.write_text("ready")
         submit("T1\nT2\n", 1)
         self.assertEqual(screen.read_text(), "")
-        self.assertEqual(json.loads(meta.read_text()), json.loads(before))
+        retried = json.loads(meta.read_text())
+        # Only T1 was submitted again. T2 was already on disk before the run.
+        self.assertEqual(set(retried.pop("input_sha256")), {"T1"})
+        self.assertEqual(retried, json.loads(before))
         self.assertEqual(marker.read_text(), "")
 
     def test_batch_timeout_with_progress_lines_or_closed_output(self):
+        self.make_inputs("T1")
         # Neither progress lines nor EOF mean the process finished the target.
         binary = self.root / "cf-af3"
         binary.write_text(f"""#!{sys.executable}
@@ -194,6 +253,7 @@ else:
                 self.assertEqual((folder / "pred/T1/T1.cif").read_text(), "retry")
 
     def test_batch_folds_in_one_process_and_retries_the_rest_alone(self):
+        self.make_inputs("T1", "T2", "T3", "T4")
         # A stand-in cf-af3: in --batch, T2's line fails and, with CRASH set, the process dies at T3.
         binary = self.root / "cf-af3"
         calls = self.root / "calls"
@@ -227,7 +287,6 @@ if batch:
 sys.exit(0 if fold(next(x[6:] for x in a if x.startswith("--out="))) else 1)
 """)
         binary.chmod(0o755)
-        (self.root / "inputs").mkdir()
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\nT3,30\nT4,40\n")
         subset = self.root / "subset.txt"
         subset.write_text("T1\nT2\nT3\nT4\n")

@@ -290,6 +290,27 @@ def main(argv=None):
         out = os.path.join(args.run, "pred", t, f"{t}.cif")
         return has_output(out) and (t not in status or str(status[t]["exit"]) == "0")
 
+    # A resume can point at a different copy of the data. Check the bytes before
+    # skipping completed folds or invalidating scores, including on a subset extension.
+    hashes = old.get("input_sha256", {})
+    requested = set(targets)
+    for t in run_meta["targets"]:
+        path = os.path.join(args.data, "inputs", t + ".json")
+        if t not in requested and (t not in hashes or not os.path.exists(path)):
+            continue  # A partial copy need not contain the rest of the panel.
+        if t not in hashes and folded_ok(t):
+            continue  # We cannot infer what produced an older prediction.
+        try:
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        except OSError as exc:
+            sys.exit(f"{t}: cannot read input: {exc}")
+        if t in hashes and hashes[t] != digest:
+            sys.exit(f"{t}: input changed, use a new --run folder")
+        hashes[t] = digest
+    if hashes:
+        run_meta["input_sha256"] = hashes
+
     # A no-op must not relabel existing predictions with a later checkout.
     if old.get("targets") == run_meta["targets"] and all(folded_ok(t) for t in targets):
         print(f"{len(targets)} of {len(targets)} targets folded")
