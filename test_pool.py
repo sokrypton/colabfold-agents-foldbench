@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,3 +86,56 @@ class CheckedPairsValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class SameTargetsRunJsonTests(unittest.TestCase):
+    """A missing or unreadable run.json must not be reported as an empty targets list:
+    the old message sent the reader to edit a file that was not there."""
+
+    def _targets(self, run):
+        return pool.same_targets([run], None)
+
+    def test_missing_run_json_says_so_and_points_at_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runs" / "r1").mkdir(parents=True)
+            (root / "runs" / "r1" / "run.json").write_text(
+                json.dumps({"targets": ["t1"]}), encoding="utf-8")
+            cwd = os.getcwd()
+            try:
+                os.chdir(root)          # the hint looks for runs/<name> under the cwd
+                with self.assertRaises(SystemExit) as e:
+                    self._targets("r1")
+            finally:
+                os.chdir(cwd)
+            msg = str(e.exception)
+            self.assertIn("no such file", msg)
+            self.assertIn("runs/r1", msg)           # names the run that does exist
+            self.assertNotIn("targets list", msg)   # not the empty-list message
+
+    def test_unparsable_run_json_is_named_as_json_not_as_missing_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "r2"
+            run.mkdir()
+            (run / "run.json").write_text("{\"targets\": [\"t1\"", encoding="utf-8")
+            with self.assertRaises(SystemExit) as e:
+                self._targets(str(run))
+            msg = str(e.exception)
+            self.assertIn("not valid JSON", msg)
+            self.assertNotIn("targets list", msg)
+
+    def test_empty_targets_list_still_gets_the_original_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "r3"
+            run.mkdir()
+            (run / "run.json").write_text(json.dumps({"targets": []}), encoding="utf-8")
+            with self.assertRaises(SystemExit) as e:
+                self._targets(str(run))
+            self.assertIn("nonempty targets list", str(e.exception))
+
+    def test_a_good_run_json_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "r4"
+            run.mkdir()
+            (run / "run.json").write_text(json.dumps({"targets": ["t1", "t2"]}), encoding="utf-8")
+            self.assertEqual(self._targets(str(run)), {"t1", "t2"})

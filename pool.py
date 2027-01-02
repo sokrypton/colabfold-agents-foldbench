@@ -68,10 +68,22 @@ def same_targets(runs, wanted):
     asked = {}
     for run in dict.fromkeys(runs):
         path = os.path.join(run, "run.json")
+        # A missing or unreadable run.json is its own failure, and saying "add a targets
+        # list" sends the reader to edit a file that is not there. The common cause is a
+        # run named without its directory, which is how every other tool here takes it.
         try:
             with open(path, encoding="utf-8") as f: meta = json.load(f)
         except FileNotFoundError:
-            meta = None
+            hint = ""
+            if os.path.isdir(os.path.join("runs", run)):
+                hint = f" Did you mean runs/{run}?"
+            sys.exit(f"{path}: no such file. Name each run by its path, directory and all, "
+                     f"as score.py --run= takes it.{hint}")
+        except OSError as e:
+            sys.exit(f"{path}: cannot be read ({e.strerror}).")
+        except ValueError as e:
+            sys.exit(f"{path}: is not valid JSON ({e}). It is written by run.py; a partial "
+                     "write from an interrupted run has to be repaired or the run refolded.")
         found = meta.get("targets") if isinstance(meta, dict) else None
         if not isinstance(found, list) or not found or not all(isinstance(t, str) and t.split() == [t] for t in found):
             sys.exit(f"{path}: need a nonempty targets list to distinguish unrequested targets from failures. For a run made before run.py "
