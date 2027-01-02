@@ -19,6 +19,7 @@ from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 
 SEEDS = ["42", "66", "101", "2024", "8888"]      # FoldBench's five (every published input carries them)
+CCD = None
 
 
 def foldbench_form(job):
@@ -63,7 +64,7 @@ def upper_ids(cif):
                 return s
     rename, n = {}, 0
     for i in ids:
-        if i in taken:
+        if i in taken or i in rename:
             continue
         while name(n) in taken:
             n += 1

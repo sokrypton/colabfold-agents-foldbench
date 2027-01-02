@@ -96,6 +96,8 @@ def fetch(what, archive_name, digest, sums, size, args):
                 sys.exit(f"{sums}:{lineno}: malformed checksum line")
             d, name = parts
             want[name] = d
+    if not want:
+        sys.exit(f"{sums}: no checksum entries found")
     out = os.path.join(args.data, what)
     os.makedirs(out, exist_ok=True)
 

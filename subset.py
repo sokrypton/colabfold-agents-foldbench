@@ -28,12 +28,16 @@ def select_subset(rows, scale):
         pdb_id = r.get("pdb_id")
         tasks = r.get("tasks")
         raw_tokens = r.get("tokens")
-        if not pdb_id or tasks is None or raw_tokens is None:
+        if not isinstance(pdb_id, str) or not pdb_id.strip() or tasks is None or raw_tokens is None:
             raise ValueError(f"manifest row {idx}: missing required pdb_id/tasks/tokens field")
+        if isinstance(raw_tokens, bool):
+            raise ValueError(f"manifest row {idx} ({pdb_id}): invalid tokens {raw_tokens!r}")
         try:
             tokens = int(raw_tokens)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"manifest row {idx} ({pdb_id}): invalid tokens {raw_tokens!r}") from exc
+        if tokens < 0:
+            raise ValueError(f"manifest row {idx} ({pdb_id}): invalid tokens {raw_tokens!r}")
         parsed.append((pdb_id, tokens, set(tasks.split())))
     chosen = set()
     for task, n in PER_TASK.items():
@@ -75,6 +79,9 @@ def main(argv=None):
     if args.within:
         with open(args.within) as f:
             inside = set(f.read().split())
+        for idx, r in enumerate(rows, 1):
+            if "pdb_id" not in r:
+                raise ValueError(f"manifest row {idx}: missing required pdb_id/tasks/tokens field")
         rows = [r for r in rows if r["pdb_id"] in inside]
 
     picked = select_subset(rows, args.scale)

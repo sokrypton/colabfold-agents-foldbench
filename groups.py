@@ -54,7 +54,7 @@ def _write_text_atomic(path, text):
 
 
 def main():
-    runs = sorted(glob.glob(os.path.join(HERE, "reference/stock-*-s*")))
+    runs = sorted(glob.glob(os.path.join(glob.escape(HERE), "reference/stock-*-s*")))
     if not runs:
         raise SystemExit(f"{os.path.join(HERE, 'reference')}: no stock-*-s* reference runs found")
     with open(os.path.join(runs[0], "run.json")) as rf:

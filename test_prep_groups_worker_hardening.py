@@ -64,6 +64,23 @@ class GroupsHardeningTests(unittest.TestCase):
             self.assertFalse(Path(str(target) + ".part").exists())
             self.assertFalse(target.exists())
 
+    def test_glob_metacharacters_in_root_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "dir[1]"
+            rd = root / "reference" / "stock-test-s00"
+            rd.mkdir(parents=True)
+            (rd / "run.json").write_text(json.dumps({"targets": ["t1"]}), encoding="utf-8")
+            (root / "manifest.csv").write_text(
+                "pdb_id,tasks,tokens,model_tokens\nt1,interface_protein_protein,100,100\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(groups, "HERE", str(root)), \
+                 mock.patch.object(groups.pool, "top", return_value={("t1", "A:B"): 0.9}), \
+                 mock.patch.object(groups.ligands, "top", return_value={}), \
+                 mock.patch("builtins.print"):
+                groups.main()
+            self.assertTrue((root / "groups.csv").is_file())
+
 
 class GetInputsHardeningTests(unittest.TestCase):
     def test_missing_local_archive_exits_cleanly(self):
@@ -94,13 +111,35 @@ class GetInputsHardeningTests(unittest.TestCase):
                     get_inputs.fetch("inputs", "unused.tar.xz", "0" * 64, "BADSUMS", "1 B", args)
             self.assertIn("malformed checksum line", str(cm.exception))
 
+            (root / "EMPTYSUMS").write_text("\n   \n", encoding="utf-8")
+            with mock.patch.object(get_inputs, "HERE", str(root)):
+                with self.assertRaises(SystemExit) as cm:
+                    get_inputs.fetch("inputs", "unused.tar.xz", "0" * 64, "EMPTYSUMS", "1 B", args)
+            self.assertIn("no checksum entries", str(cm.exception))
+
 
 class SubsetHardeningTests(unittest.TestCase):
     def test_malformed_manifest_rows_raise_value_error(self):
         with self.assertRaisesRegex(ValueError, "missing required"):
             subset.select_subset([{"pdb_id": "t1", "tasks": "monomer_protein"}], 1.0)
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            subset.select_subset([{"pdb_id": "   ", "tasks": "monomer_protein", "tokens": "10"}], 1.0)
         with self.assertRaisesRegex(ValueError, "invalid tokens"):
             subset.select_subset([{"pdb_id": "t1", "tasks": "monomer_protein", "tokens": "abc"}], 1.0)
+        with self.assertRaisesRegex(ValueError, "invalid tokens"):
+            subset.select_subset([{"pdb_id": "t1", "tasks": "monomer_protein", "tokens": True}], 1.0)
+        with self.assertRaisesRegex(ValueError, "invalid tokens"):
+            subset.select_subset([{"pdb_id": "t1", "tasks": "monomer_protein", "tokens": "-5"}], 1.0)
+
+    def test_within_missing_pdb_id_column_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "manifest.csv"
+            manifest.write_text("id,tasks,tokens\nt1,monomer_protein,100\n", encoding="utf-8")
+            within = root / "within.txt"
+            within.write_text("t1\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing required"):
+                subset.main([str(manifest), f"--within={within}", f"--out={root / 'sub.txt'}"])
 
     def test_subset_main_cleans_part_on_replace_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -136,11 +175,12 @@ class PrepareHardeningTests(unittest.TestCase):
         }
         with mock.patch.dict(sys.modules, mods):
             sys.modules.pop("prepare", None)
+            self.addCleanup(sys.modules.pop, "prepare", None)
             mod = importlib.import_module("prepare")
-            return mod, fake_structure
+            return mod, fake_structure, fake_fi, fake_ccd
 
     def test_upper_ids_renames_non_ascii_uppercase_chains(self):
-        mod, fake_structure = self._import_prepare_with_stub_af3()
+        mod, fake_structure, _, _ = self._import_prepare_with_stub_af3()
         renamed_maps = []
 
         class FakeStruc:
@@ -159,12 +199,18 @@ class PrepareHardeningTests(unittest.TestCase):
         self.assertEqual(mod.upper_ids("dummy"), "RENAMED_CIF")
         self.assertEqual(renamed_maps, [{"\u00c4": "B"}])
 
+        # Duplicate invalid chain ID keeps its first assigned name without burning extra letters.
+        renamed_maps.clear()
+        fake_structure.from_mmcif = lambda *a, **kw: FakeStruc(["A", "a-1", "a-1", "b-2"])
+        self.assertEqual(mod.upper_ids("dummy"), "RENAMED_CIF")
+        self.assertEqual(renamed_maps, [{"a-1": "B", "b-2": "C"}])
+
         # Pure ASCII uppercase stays None.
         fake_structure.from_mmcif = lambda *a, **kw: FakeStruc(["A", "B", "AA"])
         self.assertIsNone(mod.upper_ids("dummy"))
 
     def test_prepare_write_atomic_cleans_part_on_error(self):
-        mod, _ = self._import_prepare_with_stub_af3()
+        mod, _, _, _ = self._import_prepare_with_stub_af3()
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "job.json"
             def boom(part):
@@ -173,6 +219,61 @@ class PrepareHardeningTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mod._write_atomic(str(out), boom)
             self.assertFalse(Path(str(out) + ".part").exists())
+
+    def test_prepare_main_end_to_end_and_reraises_when_upper_ids_returns_none(self):
+        mod, fake_structure, fake_fi, fake_ccd = self._import_prepare_with_stub_af3()
+        fake_ccd.Ccd = lambda: {}
+
+        class FakeParsed:
+            def __init__(self, seq):
+                self._seq = seq
+            def to_json(self):
+                return json.dumps({
+                    "name": "orig",
+                    "sequences": [{"protein": {"id": "A", "sequence": self._seq}}],
+                    "bondedAtomPairs": None,
+                })
+
+        def fake_from_mmcif(text, ccd):
+            if text == "GOOD":
+                return FakeParsed("ACDE")
+            if text == "NEEDS_RENAME":
+                raise ValueError("IDs must be upper case letters")
+            if text == "RENAMED_OK":
+                return FakeParsed("FGHI")
+            if text == "STILL_BAD":
+                raise ValueError("IDs must be upper case letters (unfixable)")
+            raise ValueError("unexpected cif")
+
+        fake_fi.Input = types.SimpleNamespace(from_mmcif=fake_from_mmcif)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fb = root / "fb" / "targets"
+            fb.mkdir(parents=True)
+            (fb / "monomer_protein.csv").write_text("pdb_id\nt_ok\nt_ren\nt_bad\n", encoding="utf-8")
+            truth = root / "truth"
+            truth.mkdir()
+            (truth / "t_ok.cif").write_text("GOOD", encoding="utf-8")
+            (truth / "t_ren.cif").write_text("NEEDS_RENAME", encoding="utf-8")
+            (truth / "t_bad.cif").write_text("STILL_BAD", encoding="utf-8")
+            out = root / "out"
+
+            def fake_upper_ids(cif):
+                return "RENAMED_OK" if cif == "NEEDS_RENAME" else None
+
+            buf = io.StringIO()
+            with mock.patch.object(mod, "upper_ids", side_effect=fake_upper_ids), \
+                 mock.patch("sys.stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.main([f"--foldbench={root / 'fb'}", f"--truth={truth}", f"--out={out}"])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertTrue((out / "jobs" / "t_ok.json").is_file())
+            self.assertTrue((out / "jobs" / "t_ren.json").is_file())
+            self.assertFalse((out / "jobs" / "t_bad.json").exists())
+            self.assertIn("FAILED t_bad: ValueError: IDs must be upper case letters (unfixable)", buf.getvalue())
+            with open(out / "manifest.csv", newline="", encoding="utf-8") as mf:
+                mrows = list(csv.DictReader(mf))
+            self.assertEqual([r["pdb_id"] for r in mrows], ["t_ok", "t_ren"])
 
 
 class OstWorkerHardeningTests(unittest.TestCase):
