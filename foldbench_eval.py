@@ -180,9 +180,19 @@ class OstWorkers:
     def _start(self, action):
         import subprocess
         r_job, w_job = os.pipe()
-        r_rc, w_rc = os.pipe()
-        p = subprocess.Popen(["ost", self.path, action, str(r_job), str(w_rc)], pass_fds=(r_job, w_rc), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            r_rc, w_rc = os.pipe()
+        except BaseException:
+            os.close(r_job)
+            os.close(w_job)
+            raise
+        try:
+            p = subprocess.Popen(["ost", self.path, action, str(r_job), str(w_rc)], pass_fds=(r_job, w_rc), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except BaseException:        # (no worker: all four ends closed here, so a retry does not leak them - KITE)
+            for fd in (r_job, w_job, r_rc, w_rc):
+                os.close(fd)
+            raise
         os.close(r_job)
         os.close(w_rc)
         w = (p, os.fdopen(w_job, "w"), os.fdopen(r_rc, "r"))
@@ -278,8 +288,12 @@ def residue_minima(real):
             ok = False
         if not ok:
             return real(atom_distances, atoms_per_res1, atoms_per_res2)
-        s1 = np.concatenate(([0], np.cumsum(n1)[:-1]))
-        s2 = np.concatenate(([0], np.cumsum(n2)[:-1]))
+        # (the starts as np.intp: an unsigned count's cumsum is uint64, and [0] with it would make float64 indices, which
+        # reduceat rejects - KITE, WARP)
+        s1 = np.zeros(len(n1), dtype=np.intp)
+        s2 = np.zeros(len(n2), dtype=np.intp)
+        np.cumsum(n1[:-1], dtype=np.intp, out=s1[1:])
+        np.cumsum(n2[:-1], dtype=np.intp, out=s2[1:])
         return np.minimum.reduceat(np.minimum.reduceat(d, s1, axis=0), s2, axis=1).astype(np.float64)
     return atom_distances_to_residue_distances
 

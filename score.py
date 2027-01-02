@@ -342,10 +342,19 @@ for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):
 # OpenStructure's TM-score (bindings.WrappedMMAlign, about half of a comparison) from fastmm/build.sh's library when it is built:
 # OpenStructure 2.8.0's own US-align code, the same arithmetic, with each refinement step computed once per call. Every value
 # of every table and comparison is the same (OpenBind-0 seed 50: all 607 calls checked against the built-in one, FASTMM_CHECK=1).
+# Only where the --ost install is the one it was built from, OpenStructure 2.8.0 with a 32-bit Real (fastmm_patch.supported);
+# any other install scores with its own TM-score, and says so here.
 _fastmm = os.environ.get("FOLDBENCH_FASTMM_LIB") or os.path.join(HERE, "scorer", "fastmm", "libfastmm.so")
 if os.environ.get("FOLDBENCH_FASTMM", "1") != "0" and os.path.isfile(_fastmm):
-    env["FASTMM_LIB"] = _fastmm
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (os.path.join(HERE, "fastmm"), env.get("PYTHONPATH")) if p)
+    _probe = subprocess.run([os.path.join(ost, "python"), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fastmm_patch; "
+                             "ok, why = fastmm_patch.supported(); print('ok' if ok else why)", os.path.join(HERE, "fastmm")],
+                            env=env, capture_output=True, text=True)
+    _why = (_probe.stdout.strip().splitlines() or [f"the OpenStructure check failed (exit {_probe.returncode})"])[-1]
+    if _why == "ok":
+        env["FASTMM_LIB"] = _fastmm
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (os.path.join(HERE, "fastmm"), env.get("PYTHONPATH")) if p)
+    else:
+        print(f"fastmm: {_why} - scoring with OpenStructure's own TM-score (same scores, without the speedup)", file=sys.stderr)
 py = os.path.join(ost, "python")
 r = subprocess.run([*evaluator, "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
                     "--ground_truth_dir", os.path.abspath(args.truth), "--targets", *present],

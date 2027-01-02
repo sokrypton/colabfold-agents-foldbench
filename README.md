@@ -176,6 +176,23 @@ bonds), and FoldBench's loop alone gives those differences between two runs. Sco
 make it faster. `FOLDBENCH_WORKERS=N` caps how many comparisons run at once (the default is one per CPU) if memory is tight;
 `FOLDBENCH_COMPARISONS_FIRST=0` uses FoldBench's loop alone.
 
+Four more parts cut a 150-target score on 16 CPUs from 264 s to 176 s, again with the same tables and comparisons
+(OpenBind-0 seed 50), each with its own off switch:
+
+| part | switch (default on) |
+|---|---|
+| OpenStructure's TM-score (about half a comparison) from `fastmm/`: its own US-align code with each refinement step computed once a call. Run `fastmm/build.sh` once; without the library the built-in TM-score runs | `FOLDBENCH_FASTMM=0`; `FOLDBENCH_FASTMM_LIB=<path>` for another build |
+| one OpenStructure process forked per comparison from a started one, not a fresh start each time | `FOLDBENCH_OST_WORKERS=0` |
+| DockQ's residue-pair minima with `np.minimum.reduceat` instead of its loop over pairs | `FOLDBENCH_DOCKQ_MINIMA=0` |
+| each mmCIF file tokenized once per DockQ process, the rows of one target grouped | `FOLDBENCH_DOCKQ_GROUPED=0` |
+
+`fastmm/` is OpenStructure 2.8.0's code and assumes its 32-bit `Real`, as FoldBench's environment has it. `score.py` checks
+the `--ost` install before using it; with another version or a 64-bit `Real` it prints `fastmm: ...` and scores with the
+install's own TM-score. To check the library on your own install, run once with `FASTMM_CHECK=1 FASTMM_LOG=<file>`: every
+call is computed both ways and the built-in result is kept. `python fastmm/fastmm_patch.py --summary <file>` then counts
+the calls fastmm computed (`SAME` or `DIFF`), those it handed to the built-in one by reason (`FALLBACK mapping`, `empty`,
+`native:...`) and errors (`ERR`). Use the run with checking off for times and outputs.
+
 > **Scored something before December 28, 18:22 UTC? Pull this repository and run `score.py` on it again.** It reuses the finished
 > comparisons and folds nothing. FoldBench at the commit we use could give an interface the DockQ of another one in the same complex.
 > FoldBench [corrected that](https://github.com/BEAM-Labs/FoldBench/commit/9eb9e9a19ee8a970f7961402d5077cb0009268e0) on December 7, and
